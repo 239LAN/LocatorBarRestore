@@ -101,7 +101,7 @@ UNTRACK 01 ... 00                                                               
 
 ### 4.1 安装步骤
 
-1. 将 `LocatorBarRestore-1.0.0.jar` 放置于服务端 `plugins/` 目录
+1. 将 `LocatorBarRestore-1.0.1.jar` 放置于服务端 `plugins/` 目录
 2. 以 Java 25 启动 Folia 26.3
 3. 控制台输出以下日志即表示加载成功：
 
@@ -223,7 +223,7 @@ Beta 进入时，Alpha 接收的数据包：
 
 ```bash
 mvn clean package
-# 输出：target/LocatorBarRestore-1.0.0.jar
+# 输出：target/LocatorBarRestore-1.0.1.jar
 ```
 
 需要 JDK 25。依赖仅为编译期的 `dev.folia:folia-api` 与 `io.netty:netty-buffer`，

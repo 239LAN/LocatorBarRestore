@@ -1,5 +1,5 @@
 name: LocatorBarRestore
-version: '1.0.0'
+version: '1.0.1'
 main: com.locatorbar.folia.LocatorBarPlugin
 api-version: '26.3'
 folia-supported: true

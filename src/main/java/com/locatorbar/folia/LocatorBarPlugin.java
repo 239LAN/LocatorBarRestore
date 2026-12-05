@@ -58,15 +58,19 @@ import java.util.logging.Level;
  */
 public final class LocatorBarPlugin extends JavaPlugin implements Listener {
 
-    /** 每个玩家在自己的线程上写的坐标快照 */
+    /** 每个玩家在自己的线程上写的坐标快照；at 为写入时刻（nanoTime），用于识别停更的条目 */
     private record Snapshot(UUID world, int x, int y, int z, Integer teamColor,
-                            boolean sneaking, boolean invisible, boolean spectator) {}
+                            boolean sneaking, boolean invisible, boolean spectator, long at) {}
 
     /** 已经发给某个 viewer 的某个目标，用来算差量 */
     private record Sent(int x, int y, int z) {}
 
     private static final class ViewerState {
         final Map<UUID, Sent> sent = new HashMap<>();
+        /** 需要先撤掉客户端上全部标记再重建：配置重载、重生、换维度都会置位 */
+        volatile boolean resync;
+        /** 上一轮 tick 时所在的维度；用于兜住未触发事件的换维度 */
+        UUID lastWorld;
     }
 
     private final Map<UUID, Snapshot> index = new ConcurrentHashMap<>();
@@ -136,9 +140,11 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
         reloadConfig();
         config = PluginConfig.load(getConfig(), getLogger());
 
-        // 颜色 / 样式 / 开关只要变了，已发的 waypoint 都得重来，否则颜色不会更新
+        // 颜色 / 样式 / 开关只要变了，已发的 waypoint 都得重来，否则颜色不会更新。
+        // 注意不能只清本地账本：客户端那边仍然记着这些标记，必须让每个 viewer
+        // 在自己的线程上发一遍 UNTRACK 再重建，否则会留下没有对应玩家的孤儿点。
         for (ViewerState st : viewers.values()) {
-            st.sent.clear();
+            st.resync = true;
         }
         // 周期可能变了，调度要重排
         restartAll();
@@ -159,11 +165,34 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
 
     // ------------------------------------------------------------ 主循环
 
+    /** reload 后重建调度：周期可能变了，已发的点也要作废重发。 */
+    void restartAll() {
+        for (var task : tasks.values()) {
+            task.cancel();
+        }
+        tasks.clear();
+        for (ViewerState st : viewers.values()) {
+            st.resync = true;
+        }
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            startTracking(p);
+        }
+    }
+
+    /**
+     * 启动某个玩家的周期任务。
+     * 句柄被判 cancelled 时不能当成"已在运行"直接返回：玩家死亡后实体 retire 会把
+     * 任务连带取消，此时快照会永久停在死亡位置，在别人屏幕上就是一个没有玩家的点。
+     */
     void startTracking(Player player) {
         UUID id = player.getUniqueId();
         viewers.computeIfAbsent(id, k -> new ViewerState());
-        if (tasks.containsKey(id)) {
-            return;
+        var alive = tasks.get(id);
+        if (alive != null) {
+            if (!alive.isCancelled()) {
+                return;
+            }
+            tasks.remove(id);
         }
         // Folia：跑在玩家自己的区域线程上，retired 传 null
         var task = player.getScheduler().runAtFixedRate(this, t -> tick(player), null,
@@ -172,21 +201,6 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
             tasks.put(id, task);
         }
     }
-
-    /** reload 后重建调度：周期可能变了，已发的点也要作废重发。 */
-    void restartAll() {
-        for (var task : tasks.values()) {
-            task.cancel();
-        }
-        tasks.clear();
-        for (ViewerState st : viewers.values()) {
-            st.sent.clear();
-        }
-        for (Player p : Bukkit.getOnlinePlayers()) {
-            startTracking(p);
-        }
-    }
-
     private void tick(Player viewer) {
         if (!viewer.isOnline()) {
             return;
@@ -199,11 +213,25 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
         // 发布自己的快照：只有自己的区域线程会写这一条
         index.put(vid, new Snapshot(wid, px, py, pz, ownTeamColor(viewer),
                 viewer.isSneaking(), viewer.isInvisible(),
-                viewer.getGameMode() == GameMode.SPECTATOR));
+                viewer.getGameMode() == GameMode.SPECTATOR, System.nanoTime()));
 
         ViewerState st = viewers.get(vid);
         if (st == null) {
             return;
+        }
+
+        // 换维度时客户端上的点会全部失效，但事件不一定在所有传送路径上都触发；
+        // 这里再按维度变化兜一次，保证旧世界的点一定被撤掉。
+        if (st.lastWorld != null && !st.lastWorld.equals(wid)) {
+            st.resync = true;
+        }
+        st.lastWorld = wid;
+
+        // 重载 / 重生 / 换维度后，客户端上仍记着上一轮的全部标记。
+        // 必须先逐个撤掉再重建，否则这些标记会停在旧坐标上，成为没有对应玩家的孤儿点。
+        if (st.resync) {
+            st.resync = false;
+            untrackAll(viewer, st);
         }
 
         // 总开关关掉，或本人被 /locatorbar toggle 关掉 -> 把已发的都撤掉
@@ -214,6 +242,11 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
 
         Map<UUID, Sent> next = new HashMap<>();
         long r2 = (long) config.range * config.range;
+        // 发布者任务停摆（实体 retire、所在区域长时间卡住）时，其快照会一直停在旧坐标。
+        // 超过时限定为不存在，避免别人屏幕上留下一个不会移动的点。
+        long intervalMs = config.intervalTicks * 50L;
+        long staleNanos = Math.max(5_000L, intervalMs * 6) * 1_000_000L;
+        long now = System.nanoTime();
 
         for (Map.Entry<UUID, Snapshot> e : index.entrySet()) {
             UUID tid = e.getKey();
@@ -221,6 +254,9 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
                 continue;
             }
             Snapshot s = e.getValue();
+            if (now - s.at() > staleNanos) {
+                continue;
+            }
             if (config.sameWorldOnly && !s.world().equals(wid)) {
                 continue;
             }
@@ -308,18 +344,27 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onRespawn(PlayerRespawnEvent event) {
-        clearSent(event.getPlayer());
+        // 死亡时实体 retire 会连带取消周期任务，这里一并确认任务还在，否则该玩家的
+        // 快照会永远停在死亡坐标上，在别人屏幕上就是一个位置没有人的点。
+        startTracking(event.getPlayer());
+        requestResync(event.getPlayer());
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onWorldChange(PlayerChangedWorldEvent event) {
-        clearSent(event.getPlayer());
+        startTracking(event.getPlayer());
+        requestResync(event.getPlayer());
     }
 
-    private void clearSent(Player player) {
+    /**
+     * 请求该玩家把客户端上的标记全部撤掉再重建。
+     * 只清本地账本是不够的：客户端仍会继续绘制，直到收到对应 UNTRACK。
+     * 真正的撤销动作放到玩家自己的区域任务里执行，避免跨线程发包。
+     */
+    private void requestResync(Player player) {
         ViewerState st = viewers.get(player.getUniqueId());
         if (st != null) {
-            st.sent.clear();
+            st.resync = true;
         }
     }
 
