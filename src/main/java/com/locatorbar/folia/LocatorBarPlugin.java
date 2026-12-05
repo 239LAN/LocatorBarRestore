@@ -1,0 +1,366 @@
+/*
+ * LocatorBarRestore - 在 Folia 26.3 上恢复定位条（Locator Bar）
+ * Copyright (C) 2026 239LAN_
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+package com.locatorbar.folia;
+
+import net.kyori.adventure.text.format.TextColor;
+import org.bukkit.Bukkit;
+import org.bukkit.GameMode;
+import org.bukkit.Location;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerChangedWorldEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerRespawnEvent;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.scoreboard.Team;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Level;
+
+/**
+ * 在 Folia 26.3 上恢复定位条（Locator Bar）。
+ *
+ * Folia 摘掉了原版的 ServerWaypointManager（区域线程模型下不是线程安全的），
+ * 所以 /gamerule locatorBar 直接不存在，waypoint_transmit_range 也不生效。
+ * 但客户端渲染完全由 waypoint 包驱动，本插件绕过服务端管理器直接给每个观察者
+ * 发 ClientboundTrackedWaypointPacket，定位条就回来了。
+ *
+ * Folia 线程模型来约束：
+ *   - 每个玩家一个自己的区域任务，只读写自己的实体状态；
+ *   - 别人的坐标通过 ConcurrentHashMap 快照交换，绝不跨区域读实体；
+ *   - 每个 viewer 只给自己发包，绝不从 A 的区域线程给 B 发包。
+ */
+public final class LocatorBarPlugin extends JavaPlugin implements Listener {
+
+    /** 每个玩家在自己的线程上写的坐标快照 */
+    private record Snapshot(UUID world, int x, int y, int z, Integer teamColor,
+                            boolean sneaking, boolean invisible, boolean spectator) {}
+
+    /** 已经发给某个 viewer 的某个目标，用来算差量 */
+    private record Sent(int x, int y, int z) {}
+
+    private static final class ViewerState {
+        final Map<UUID, Sent> sent = new HashMap<>();
+    }
+
+    private final Map<UUID, Snapshot> index = new ConcurrentHashMap<>();
+    private final Map<UUID, ViewerState> viewers = new ConcurrentHashMap<>();
+    /** 每个玩家自己的固定频率任务句柄；reload 改周期时要先 cancel 再重建。 */
+    private final Map<UUID, io.papermc.paper.threadedregions.scheduler.ScheduledTask> tasks =
+            new ConcurrentHashMap<>();
+    private final Set<UUID> hidden = ConcurrentHashMap.newKeySet();
+
+    private WaypointBridge bridge;
+    private PluginConfig config;
+
+    @Override
+    public void onEnable() {
+        saveDefaultConfig();
+        config = PluginConfig.load(getConfig(), getLogger());
+
+        try {
+            bridge = WaypointBridge.create(getLogger());
+        } catch (Throwable t) {
+            getLogger().log(Level.SEVERE, "无法解析 26.3 的 waypoint 内部类，插件停用（服务端版本不匹配？）", t);
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
+
+        getServer().getPluginManager().registerEvents(this, this);
+        LocatorCommand executor = new LocatorCommand(this);
+        var cmd = getCommand("locatorbar");
+        if (cmd != null) {
+            cmd.setExecutor(executor);
+            cmd.setTabCompleter(executor);
+        }
+
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            startTracking(p);
+        }
+
+        getLogger().info("LocatorBarRestore 已启用 | " + describe());
+
+        // 启动自检：用服务端自己的编码器真实序列化，日志里能直接看到字节
+        if (config.debug) {
+            try {
+                for (String line : bridge.selfTest()) {
+                    getLogger().info("[selftest] " + line);
+                }
+            } catch (Throwable t) {
+                getLogger().log(Level.WARNING, "启动自检失败", t);
+            }
+        }
+    }
+
+    @Override
+    public void onDisable() {
+        for (var task : tasks.values()) {
+            task.cancel();
+        }
+        tasks.clear();
+        index.clear();
+        viewers.clear();
+        hidden.clear();
+    }
+
+    // ------------------------------------------------------------ 配置
+
+    PluginConfig reloadSettings() {
+        PluginConfig old = config;
+        reloadConfig();
+        config = PluginConfig.load(getConfig(), getLogger());
+
+        // 颜色 / 样式 / 开关只要变了，已发的 waypoint 都得重来，否则颜色不会更新
+        for (ViewerState st : viewers.values()) {
+            st.sent.clear();
+        }
+        // 周期可能变了，调度要重排
+        restartAll();
+        return old;
+    }
+
+    PluginConfig config() {
+        return config;
+    }
+
+    String describe() {
+        return "enabled=" + config.enabled
+                + " range=" + config.range
+                + " period=" + config.intervalTicks + "t"
+                + " color=" + config.colorMode.name().toLowerCase()
+                + " style=" + config.style;
+    }
+
+    // ------------------------------------------------------------ 主循环
+
+    void startTracking(Player player) {
+        UUID id = player.getUniqueId();
+        viewers.computeIfAbsent(id, k -> new ViewerState());
+        if (tasks.containsKey(id)) {
+            return;
+        }
+        // Folia：跑在玩家自己的区域线程上，retired 传 null
+        var task = player.getScheduler().runAtFixedRate(this, t -> tick(player), null,
+                config.intervalTicks, config.intervalTicks);
+        if (task != null) {
+            tasks.put(id, task);
+        }
+    }
+
+    /** reload 后重建调度：周期可能变了，已发的点也要作废重发。 */
+    void restartAll() {
+        for (var task : tasks.values()) {
+            task.cancel();
+        }
+        tasks.clear();
+        for (ViewerState st : viewers.values()) {
+            st.sent.clear();
+        }
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            startTracking(p);
+        }
+    }
+
+    private void tick(Player viewer) {
+        if (!viewer.isOnline()) {
+            return;
+        }
+        UUID vid = viewer.getUniqueId();
+        Location loc = viewer.getLocation();
+        UUID wid = viewer.getWorld().getUID();
+        int px = loc.getBlockX(), py = loc.getBlockY(), pz = loc.getBlockZ();
+
+        // 发布自己的快照：只有自己的区域线程会写这一条
+        index.put(vid, new Snapshot(wid, px, py, pz, ownTeamColor(viewer),
+                viewer.isSneaking(), viewer.isInvisible(),
+                viewer.getGameMode() == GameMode.SPECTATOR));
+
+        ViewerState st = viewers.get(vid);
+        if (st == null) {
+            return;
+        }
+
+        // 总开关关掉，或本人被 /locatorbar toggle 关掉 -> 把已发的都撤掉
+        if (!config.enabled || hidden.contains(vid)) {
+            untrackAll(viewer, st);
+            return;
+        }
+
+        Map<UUID, Sent> next = new HashMap<>();
+        long r2 = (long) config.range * config.range;
+
+        for (Map.Entry<UUID, Snapshot> e : index.entrySet()) {
+            UUID tid = e.getKey();
+            if (tid.equals(vid) || hidden.contains(tid)) {
+                continue;
+            }
+            Snapshot s = e.getValue();
+            if (config.sameWorldOnly && !s.world().equals(wid)) {
+                continue;
+            }
+            if (s.spectator() && !config.showSpectators) {
+                continue;
+            }
+            if (s.invisible() && config.hideInvisible) {
+                continue;
+            }
+            if (s.sneaking() && config.hideSneaking) {
+                continue;
+            }
+            long dx = (long) s.x() - px;
+            long dy = (long) s.y() - py;
+            long dz = (long) s.z() - pz;
+            if (dx * dx + dy * dy + dz * dz > r2) {
+                continue;
+            }
+            next.put(tid, new Sent(s.x(), s.y(), s.z()));
+        }
+
+        // 差量：新增 track / 坐标变化 update
+        for (Map.Entry<UUID, Sent> e : next.entrySet()) {
+            UUID tid = e.getKey();
+            Sent want = e.getValue();
+            Sent had = st.sent.get(tid);
+            int color = colorOf(tid);
+            if (had == null) {
+                bridge.track(viewer, tid, config.style, color, want.x(), want.y(), want.z());
+            } else if (!had.equals(want)) {
+                bridge.update(viewer, tid, config.style, color, want.x(), want.y(), want.z());
+            }
+        }
+        // 差量：出范围 / 换世界 / 下线 -> untrack
+        for (UUID tid : new HashSet<>(st.sent.keySet())) {
+            if (!next.containsKey(tid)) {
+                bridge.untrack(viewer, tid);
+            }
+        }
+
+        st.sent.clear();
+        st.sent.putAll(next);
+    }
+
+    private int colorOf(UUID targetId) {
+        Snapshot s = index.get(targetId);
+        return config.colorFor(targetId, s == null ? null : s.teamColor());
+    }
+
+    private static Integer ownTeamColor(Player player) {
+        Team team = player.getScoreboard().getEntryTeam(player.getName());
+        if (team == null) {
+            return null;
+        }
+        TextColor color = team.color();
+        return color == null ? null : color.value() & 0xFFFFFF;
+    }
+
+    private void untrackAll(Player viewer, ViewerState st) {
+        for (UUID target : st.sent.keySet()) {
+            bridge.untrack(viewer, target);
+        }
+        st.sent.clear();
+    }
+
+    // ------------------------------------------------------------ 事件
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onJoin(PlayerJoinEvent event) {
+        startTracking(event.getPlayer());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onQuit(PlayerQuitEvent event) {
+        UUID id = event.getPlayer().getUniqueId();
+        var task = tasks.remove(id);
+        if (task != null) {
+            task.cancel();
+        }
+        index.remove(id);
+        viewers.remove(id);
+        hidden.remove(id);
+        // 其他 viewer 的下一轮 diff 会自己发现目标消失并发 untrack
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onRespawn(PlayerRespawnEvent event) {
+        clearSent(event.getPlayer());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onWorldChange(PlayerChangedWorldEvent event) {
+        clearSent(event.getPlayer());
+    }
+
+    private void clearSent(Player player) {
+        ViewerState st = viewers.get(player.getUniqueId());
+        if (st != null) {
+            st.sent.clear();
+        }
+    }
+
+    // ------------------------------------------------------------ 对外
+
+    boolean toggleHidden(UUID id) {
+        if (hidden.remove(id)) {
+            return false;
+        }
+        hidden.add(id);
+        return true;
+    }
+
+    boolean isHidden(UUID id) {
+        return hidden.contains(id);
+    }
+
+    int trackedCount() {
+        int n = 0;
+        for (ViewerState st : viewers.values()) {
+            n += st.sent.size();
+        }
+        return n;
+    }
+
+    List<String> diagnostics() {
+        List<String> out = new ArrayList<>();
+        out.add("bridge = " + (bridge == null ? "未初始化" : "OK"));
+        out.add("config = " + describe());
+        out.add("online = " + Bukkit.getOnlinePlayers().size()
+                + "  index = " + index.size()
+                + "  viewers = " + viewers.size()
+                + "  links = " + trackedCount()
+                + "  hidden = " + hidden.size());
+        if (config.debug) {
+            try {
+                out.addAll(bridge.selfTest());
+            } catch (Throwable t) {
+                out.add("自检失败: " + t);
+            }
+        }
+        return out;
+    }
+}

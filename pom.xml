@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.locatorbar</groupId>
+    <artifactId>locatorbar-restore</artifactId>
+    <version>1.0.0</version>
+    <packaging>jar</packaging>
+
+    <name>LocatorBarRestore</name>
+    <description>在 Folia 26.3 上恢复定位条（Locator Bar）</description>
+    <url>https://github.com/239LAN/LocatorBarRestore</url>
+
+    <licenses>
+        <license>
+            <name>GNU Affero General Public License v3.0</name>
+            <url>https://www.gnu.org/licenses/agpl-3.0.txt</url>
+            <distribution>repo</distribution>
+        </license>
+    </licenses>
+
+    <developers>
+        <developer>
+            <id>239LAN</id>
+            <name>239LAN_</name>
+            <url>https://github.com/239LAN</url>
+        </developer>
+    </developers>
+
+    <scm>
+        <url>https://github.com/239LAN/LocatorBarRestore</url>
+        <connection>scm:git:https://github.com/239LAN/LocatorBarRestore.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/239LAN/LocatorBarRestore.git</developerConnection>
+    </scm>
+
+    <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <maven.compiler.release>25</maven.compiler.release>
+        <folia.api.version>26.3.build.30-stable</folia.api.version>
+        <!-- 与 Folia 26.3 自带的 netty 对齐 -->
+        <netty.version>4.2.16.Final</netty.version>
+    </properties>
+
+    <repositories>
+        <repository>
+            <id>papermc</id>
+            <url>https://repo.papermc.io/repository/maven-public/</url>
+        </repository>
+    </repositories>
+
+    <dependencies>
+        <!-- 编译期用；服务端已自带，不打进 jar -->
+        <dependency>
+            <groupId>dev.folia</groupId>
+            <artifactId>folia-api</artifactId>
+            <version>${folia.api.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <!-- WaypointBridge 的自检要用 ByteBuf 做序列化，运行时由服务端提供 -->
+        <dependency>
+            <groupId>io.netty</groupId>
+            <artifactId>netty-buffer</artifactId>
+            <version>${netty.version}</version>
+            <scope>provided</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <finalName>LocatorBarRestore-${project.version}</finalName>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+                <filtering>true</filtering>
+                <includes>
+                    <include>plugin.yml</include>
+                </includes>
+            </resource>
+            <resource>
+                <directory>src/main/resources</directory>
+                <filtering>false</filtering>
+                <excludes>
+                    <exclude>plugin.yml</exclude>
+                </excludes>
+            </resource>
+        </resources>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.13.0</version>
+                <configuration>
+                    <release>${maven.compiler.release}</release>
+                    <encoding>UTF-8</encoding>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>3.4.1</version>
+            </plugin>
+        </plugins>
+    </build>
+</project>
