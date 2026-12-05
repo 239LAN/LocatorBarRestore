@@ -53,4 +53,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: target/LocatorBarRestore-*.jar
+          overwrite_files: true
           generate_release_notes: true
