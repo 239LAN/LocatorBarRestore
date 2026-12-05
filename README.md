@@ -1,21 +1,25 @@
 # LocatorBarRestore
 
-给 **Folia 26.3** 把定位条（Locator Bar）装回来。
+为 **Folia 26.3** 恢复定位条（Locator Bar）功能。
 
-- 服务端：Folia 26.3（build 30，协议 777）
-- 依赖：无。不用 packetevents，不用 ProtocolLib
-- 运行时：Java 25
-- 许可：GNU AGPL-3.0
-- 作者：[239LAN_](https://github.com/239LAN)
+| 项目 | 说明 |
+|---|---|
+| 服务端 | Folia 26.3（build 30，协议版本 777） |
+| 依赖 | 无。不使用 packetevents，不使用 ProtocolLib |
+| 运行时 | Java 25 |
+| 许可 | GNU AGPL-3.0 |
+| 作者 | [239LAN_](https://github.com/239LAN) |
 
 ---
 
-## 一、为什么 Folia 上没有定位条
+## 一、功能缺失的成因
 
-原版 1.21.6 之后，定位条由服务端的 `ServerWaypointManager` 驱动：
-玩家按 `waypoint_transmit_range` 广播 waypoint，接收方按 `waypoint_receive_range` 收。
+自 Minecraft 1.21.6 起，定位条由服务端 `ServerWaypointManager` 驱动：发送方依据
+`waypoint_transmit_range` 属性广播 waypoint，接收方依据 `waypoint_receive_range`
+属性接收。
 
-Folia 把这套东西整个摘掉了 —— 它不是区域线程安全的。实测在 Folia 26.3 控制台执行：
+Folia 移除了该子系统，原因是其在区域化线程模型下不具备线程安全性。在 Folia 26.3
+控制台执行以下命令可验证：
 
 ```
 > gamerule locatorBar
@@ -23,39 +27,40 @@ Incorrect argument for command
 gamerule locatorBar<--[HERE]
 ```
 
-连 gamerule 都不存在，不是配置问题。
+服务端不存在该游戏规则，因此该现象不属于配置错误。
 
-但**客户端渲染只取决于有没有收到 waypoint 包**。所以只要绕过服务端管理器，
-自己给每个观察者发 `ClientboundTrackedWaypointPacket`，定位条就回来了。
+客户端渲染仅取决于是否接收到 waypoint 数据包。插件据此绕过服务端管理器，直接向
+每个观察者发送 `ClientboundTrackedWaypointPacket`，从而恢复定位条显示。
 
 ---
 
 ## 二、实现方式
 
-### Folia 线程模型
+### 2.1 Folia 线程模型
 
 ```
-每个玩家 = 一个自己的区域任务（EntityScheduler.runAtFixedRate）
-  ├─ 写自己的坐标快照进 ConcurrentHashMap（只写自己那条）
-  ├─ 读全量快照，算可见集合
-  └─ 只给自己发包（绝不从 A 的区域线程给 B 发包）
+每个在线玩家对应一个独立区域任务（EntityScheduler.runAtFixedRate）
+  ├─ 将自身坐标写入 ConcurrentHashMap 快照，仅写入自身条目
+  ├─ 读取全量快照，计算可见目标集合
+  └─ 仅向自身发送数据包，不跨区域向其他玩家发送
 ```
 
-- 不跨区域读实体：别人的坐标全部来自快照
-- 不做跨玩家发包：每个 viewer 的 diff 只作用于自己
-- 下线 / 出范围 / 换维度：下一轮 diff 自然发现，自己给自己发 `UNTRACK`
+- 不跨区域读取实体：其他玩家坐标全部来源于快照
+- 不执行跨玩家发包：每个观察者的差量计算仅作用于自身
+- 玩家下线、超出范围、切换维度：由下一轮差量计算识别，并由观察者向自身发送
+  `UNTRACK`
 
-### 反射而不是直接链接 NMS
+### 2.2 反射访问而非直接链接 NMS
 
-插件对 `net.minecraft.*` 全部走反射。版本一升级，最坏是功能失效 + 一条日志，
-不会 `NoSuchMethodError` 把插件打死。
+插件对 `net.minecraft.*` 的全部访问均通过反射完成。服务端版本变更时，最坏结果为
+功能失效并记录一条日志，不会因 `NoSuchMethodError` 导致插件加载失败。
 
 ---
 
-## 三、26.3 的真实包结构（重要）
+## 三、26.3 协议结构
 
-网上能查到的 1.21.6 协议表在 26.3 上**已经不准了**。用 26.3 服务端自带的
-`StreamCodec` 实机编码出来的字节是：
+公开可查的 1.21.6 协议文档在 26.3 上已不适用。以下字节序列由 26.3 服务端内置
+`StreamCodec` 在实机环境中编码生成：
 
 ```
 TRACK   00 | 01 <uuid:16> 11 "minecraft:default" 01 <rgb:3> 01 <x><y><z>
@@ -63,7 +68,7 @@ UPDATE  02 | 01 <uuid:16> 11 "minecraft:default" 01 <rgb:3> 01 <x><y><z>
 UNTRACK 01 | 01 <uuid:16> 00
 ```
 
-实测样张：
+实测样本：
 
 ```
 TRACK   00 0129b78c...1c64 11 6d696e6563726166743a64656661756c74 01 00ff00 01 00 40 00   (43B)
@@ -71,84 +76,88 @@ UPDATE  02 ... 01 00ff00 01 10 46 e0ffffff0f                                    
 UNTRACK 01 ... 00                                                                             (37B)
 ```
 
-两个和旧资料不一样的坑：
+与既有资料存在两处差异：
 
-1. **icon 的 color 是 3 字节 RGB**，不是 1.21.6 资料里的 4 字节 int。
-   按 4 字节写会把后面的 `type` 整条错位。
-2. `Operation` 是**包级私有类**，即使是 `public static final` 字段，
-   跨包读也要先 `setAccessible(true)`。
+1. **icon 的 color 字段为 3 字节 RGB**，并非 1.21.6 文档所述之 4 字节整型。
+   若按 4 字节写入，其后的 `type` 字段及坐标数据将整体错位。
+2. `Operation` 为**包级私有类**。即使字段声明为 `public static final`，跨包读取
+   仍须先调用 `setAccessible(true)`。
 
-包体结构（26.3）：
+数据包结构（26.3）：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| operation | VarInt | 0=TRACK 1=UNTRACK 2=UPDATE |
-| hasUuid | bool | true → 16 字节 UUID；false → String id |
+| operation | VarInt | 0=TRACK，1=UNTRACK，2=UPDATE |
+| hasUuid | bool | true 时为 16 字节 UUID；false 时为 String id |
 | style | String | `minecraft:default` |
-| hasColor | bool | |
-| color | **3 字节 RGB** | 大端 |
-| type | VarInt | 1=VEC3I 2=CHUNK 3=AZIMUTH |
-| data | | VEC3I: x,y,z 三个 VarInt |
+| hasColor | bool | — |
+| color | **3 字节 RGB** | 大端序 |
+| type | VarInt | 1=VEC3I，2=CHUNK，3=AZIMUTH |
+| data | — | VEC3I：x、y、z 三个 VarInt |
 
 ---
 
-## 四、安装
+## 四、安装与使用
 
-1. 把 `LocatorBarRestore-1.0.0.jar` 放进 `plugins/`
-2. 启动 Folia 26.3（Java 25）
-3. 控制台看到这行即成功：
+### 4.1 安装步骤
+
+1. 将 `LocatorBarRestore-1.0.0.jar` 放置于服务端 `plugins/` 目录
+2. 以 Java 25 启动 Folia 26.3
+3. 控制台输出以下日志即表示加载成功：
 
 ```
 [LocatorBarRestore] LocatorBarRestore 已启用 | enabled=true range=256 period=10t color=hash style=minecraft:default
 ```
 
-### 命令
+### 4.2 命令
 
-```
-/locatorbar status          运行状态
-/locatorbar diag            协议自检（可选，需 debug: true 才打印字节）
-/locatorbar reload          重载配置，无需重启
-/locatorbar about           版本、作者、仓库
-/locatorbar toggle [玩家]   让某人从别人的定位条上消失 / 恢复
-```
+| 命令 | 说明 |
+|---|---|
+| `/locatorbar status` | 查看运行状态 |
+| `/locatorbar diag` | 执行协议自检；需将 `debug` 设为 `true` 方可输出字节序列 |
+| `/locatorbar reload` | 重载配置，无需重启服务端 |
+| `/locatorbar about` | 查看版本、作者与仓库地址 |
+| `/locatorbar toggle [玩家]` | 将指定玩家从其他玩家的定位条中隐藏或恢复显示 |
 
 别名：`/lb`、`/locator`
-权限：`locatorbar.admin`（默认 OP）
+权限节点：`locatorbar.admin`（默认 OP）
 
-`reload` 会做三件事：重新读配置、清空已发的 waypoint、按新周期重建调度。
-改颜色和样式后能立刻在客户端看到变化。
+`reload` 执行三项操作：重新读取配置、清空已发送的 waypoint、按新周期重建调度。
+调整颜色与样式后，客户端可立即观察到变化。
 
 ---
 
-## 五、配置
+## 五、配置项
 
-全部在 `plugins/LocatorBarRestore/config.yml`，改完 `/locatorbar reload` 即生效。
+配置文件位于 `plugins/LocatorBarRestore/config.yml`。修改后执行
+`/locatorbar reload` 即可生效。
 
-| 配置项 | 默认 | 说明 |
+| 配置项 | 默认值 | 说明 |
 |---|---|---|
-| `enabled` | true | 总开关，false 立刻撤掉所有已发的点 |
-| `tracking.range` | 256 | 追踪半径（方块），8–4096 |
-| `tracking.update-interval-ticks` | 10 | 刷新周期，1–200 tick |
-| `tracking.same-world-only` | true | 只显示同维度的人 |
-| `visibility.show-spectators` | false | 旁观者是否可见 |
-| `visibility.hide-sneaking` | false | 潜行是否隐藏 |
-| `visibility.hide-invisible` | true | 隐身是否隐藏 |
-| `waypoint.color-mode` | hash | `hash` / `fixed` / `team` |
-| `waypoint.fixed-color` | #3AB3DA | `fixed` 模式的颜色 |
-| `waypoint.colors` | 6 色 | `hash` / `team` 的颜色池 |
-| `waypoint.style` | minecraft:default | 取自客户端 `waypoint_style/` |
-| `debug` | false | 打印协议自检字节 |
+| `enabled` | true | 总开关；设为 false 时立即撤销所有已发送的标记 |
+| `tracking.range` | 256 | 追踪半径（方块），取值 8–4096 |
+| `tracking.update-interval-ticks` | 10 | 刷新周期（tick），取值 1–200 |
+| `tracking.same-world-only` | true | 仅显示同维度玩家 |
+| `visibility.show-spectators` | false | 旁观模式玩家是否可见 |
+| `visibility.hide-sneaking` | false | 潜行状态是否隐藏 |
+| `visibility.hide-invisible` | true | 隐身状态是否隐藏 |
+| `waypoint.color-mode` | hash | 取值 `hash`、`fixed`、`team` |
+| `waypoint.fixed-color` | #3AB3DA | `fixed` 模式使用的颜色 |
+| `waypoint.colors` | 6 色 | `hash` 与 `team` 模式的颜色池 |
+| `waypoint.style` | minecraft:default | 图标样式，取自客户端 `waypoint_style/` 目录 |
+| `debug` | false | 是否输出协议自检字节 |
 
-`color-mode: team` 会读目标玩家所在队伍的颜色，没有队伍时退回 hash。
+`color-mode` 设为 `team` 时，读取目标玩家所属队伍的颜色；目标玩家无队伍时退回
+`hash` 模式分配。
 
 ---
 
-## 六、实测记录（真实 Folia 26.3）
+## 六、实测记录
 
-环境：Folia 26.3 build 30，Java 25，Linux，离线模式，平坦世界，
-客户端为 mineflayer（经 ViaBackwards 接入）。
+测试环境：Folia 26.3 build 30，Java 25，Linux，离线模式，平坦世界；客户端为
+mineflayer，经 ViaBackwards 接入。
 
-### 1. 自检
+### 6.1 协议自检
 
 ```
 [selftest] packet  = net.minecraft.network.protocol.game.ClientboundTrackedWaypointPacket
@@ -158,9 +167,9 @@ UNTRACK 01 ... 00                                                               
 [selftest] UNTRACK = 01 (1B) ... (37B)
 ```
 
-### 2. 两个真实客户端
+### 6.2 双客户端收发
 
-Alpha 收到的包（Beta 进场时）：
+Beta 进入时，Alpha 接收的数据包：
 
 ```json
 {"operation":"track",
@@ -170,41 +179,43 @@ Alpha 收到的包（Beta 进场时）：
    "type":"vec3i","data":{"x":-1,"y":-60,"z":3}}}
 ```
 
-移动时收到 `update`；Beta 退出时 Alpha 收到 `untrack`：
+目标玩家移动时接收 `update`；Beta 退出后，Alpha 接收 `untrack`：
 
 ```json
 {"operation":"untrack","waypoint":{"hasUUID":true,"uuid":"1110dc55-...","type":"empty"}}
 ```
 
-### 3. 对照组
+### 6.3 对照结果
 
-| 条件 | 收到的 waypoint 包 |
+| 条件 | 接收到的 waypoint 数据包数量 |
 |---|---|
-| 不装插件 | **0** |
-| 装插件，两个玩家进场 | 2（track） |
-| 其中一个退出 | 1（untrack） |
+| 未安装插件 | **0** |
+| 安装插件，两名玩家进入 | 2（track） |
+| 其中一名玩家退出 | 1（untrack） |
 
-### 4. 配置热重载
+### 6.4 配置热重载
 
 | 操作 | 结果 |
 |---|---|
-| `color-mode: fixed` + `fixed-color: #FF0000` → reload | 客户端收到 `color {255,0,0}` |
-| 改回 `hash` → reload | 客户端收到 `color {128,199,31}`（#80C71F） |
-| `enabled: false` → reload | 收到 0 个包 |
+| 设 `color-mode: fixed`、`fixed-color: #FF0000` 后执行 reload | 客户端接收到 `color {255,0,0}` |
+| 恢复为 `hash` 后执行 reload | 客户端接收到 `color {128,199,31}`（#80C71F） |
+| 设 `enabled: false` 后执行 reload | 接收数据包数量为 0 |
 
 ---
 
 ## 七、已知限制
 
-- **只保证 26.3**。之后的版本若改了 `ClientboundTrackedWaypointPacket` 的工厂方法
-  或 icon 结构，升级前请开 `debug: true` 跑一次 `/locatorbar diag`。
-- **自定义 style 需要资源包**。客户端没有该 `waypoint_style` 资源时不要用，
-  保持 `minecraft:default`（内置可用的还有 `minecraft:bowtie`）。
-- **关服时不清场**。`onDisable` 不补发 `UNTRACK`，避免关服时炸线程检查；
-  客户端残留的点会在重连后消失。
-- **视觉渲染未做截图验证**。本环境没有图形客户端，验证到的是协议层：
-  真实 26.3 服务端 → 真实客户端解码出正确字段。HUD 绘制是原版代码，不经过本插件。
-- **`/locatorbar toggle` 的状态只在内存**，重启后清空。
+- **仅保证兼容 26.3**。若后续版本变更 `ClientboundTrackedWaypointPacket` 的工厂
+  方法或 icon 结构，升级前应先将 `debug` 设为 `true` 并执行一次
+  `/locatorbar diag`。
+- **自定义 style 需配套资源包**。客户端缺少对应 `waypoint_style` 资源时不建议使用；
+  建议保持 `minecraft:default`。内置可用样式另有 `minecraft:bowtie`。
+- **服务端关闭时不执行清理**。`onDisable` 不补发 `UNTRACK`，以避免关服阶段触发
+  线程检查异常；客户端残留标记将在重新连接后消失。
+- **未进行视觉渲染截图验证**。测试环境不具备图形客户端，验证范围为协议层：
+  真实 26.3 服务端发送的数据包经真实客户端解码后字段正确。HUD 绘制由原版代码
+  完成，不经过本插件。
+- **`/locatorbar toggle` 状态仅保存在内存**，服务端重启后清空。
 
 ---
 
@@ -212,26 +223,26 @@ Alpha 收到的包（Beta 进场时）：
 
 ```bash
 mvn clean package
-# → target/LocatorBarRestore-1.0.0.jar
+# 输出：target/LocatorBarRestore-1.0.0.jar
 ```
 
-需要 JDK 25。依赖只有编译期的 `dev.folia:folia-api` 和 `io.netty:netty-buffer`，
-都不打进 jar。
+需要 JDK 25。依赖仅为编译期的 `dev.folia:folia-api` 与 `io.netty:netty-buffer`，
+均不打包进 jar。
 
-`verify/` 下是两个端到端测试脚本（需要 node + mineflayer）：
+`verify/` 目录包含两个端到端测试脚本，依赖 Node.js 与 mineflayer：
 
 ```bash
 npm install mineflayer
-BOT_VERSION=1.21.11 node verify/test.js     # TRACK / UPDATE
-node verify/test2.js                        # UNTRACK
+BOT_VERSION=1.21.11 node verify/test.js     # 验证 TRACK / UPDATE
+node verify/test2.js                        # 验证 UNTRACK
 ```
 
-注意：26.1 客户端接 26.3 服务端时，ViaBackwards 对 movement 包的翻译不完整，
-bot 会被 `Invalid move player packet received` 踢掉。脚本里屏蔽了移动包即可稳定在线 ——
-这只影响测试，不影响真实客户端。
+注意事项：以 26.1 客户端连接 26.3 服务端时，ViaBackwards 对移动数据包的转换不完整，
+客户端将被以 `Invalid move player packet received` 断开连接。测试脚本中对移动数据包
+作了抑制处理，可维持稳定在线。该现象仅影响测试环境，不影响真实客户端。
 
 ---
 
 ## 许可
 
-GNU Affero General Public License v3.0，见 [LICENSE](LICENSE)。
+GNU Affero General Public License v3.0，详见 [LICENSE](LICENSE)。
