@@ -123,7 +123,8 @@ final class LocatorCommand implements CommandExecutor, TabCompleter {
         sender.sendMessage(Component.text("许可   ", NamedTextColor.GRAY)
                 .append(Component.text("GNU AGPL-3.0", NamedTextColor.WHITE)));
         sender.sendMessage(Component.text("服务端 ", NamedTextColor.GRAY)
-                .append(Component.text("Folia 26.3（协议 777）", NamedTextColor.WHITE)));
+                .append(Component.text("Folia " + plugin.getServer().getMinecraftVersion()
+                        + "（" + plugin.getServer().getBukkitVersion() + "）", NamedTextColor.WHITE)));
     }
 
     @Override

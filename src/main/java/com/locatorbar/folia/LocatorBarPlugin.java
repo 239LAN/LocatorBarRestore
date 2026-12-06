@@ -108,7 +108,7 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
             startTracking(p);
         }
 
-        getLogger().info("LocatorBarRestore 已启用 | " + describe());
+        getLogger().info("LocatorBarRestore 已启用 | " + describe() + " | " + bridge.describe());
 
         // 启动自检：用服务端自己的编码器真实序列化，日志里能直接看到字节
         if (config.debug) {
@@ -392,7 +392,7 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
 
     List<String> diagnostics() {
         List<String> out = new ArrayList<>();
-        out.add("bridge = " + (bridge == null ? "未初始化" : "OK"));
+        out.add("bridge = " + (bridge == null ? "未初始化" : bridge.describe()));
         out.add("config = " + describe());
         out.add("online = " + Bukkit.getOnlinePlayers().size()
                 + "  index = " + index.size()

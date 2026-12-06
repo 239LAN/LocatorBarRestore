@@ -1,12 +1,13 @@
 # LocatorBarRestore
 
-为 **Folia 26.3** 恢复定位条（Locator Bar）功能。
+为 **Folia 1.21.6 – 26.3** 恢复定位条（Locator Bar）功能。
 
 | 项目 | 说明 |
 |---|---|
-| 服务端 | Folia 26.3（build 30，协议版本 777） |
+| 服务端 | Folia 1.21.6 – 26.3（实测 1.21.6 / 1.21.8 / 1.21.11 / 26.1.2 / 26.2 / 26.3） |
 | 依赖 | 无。不使用 packetevents，不使用 ProtocolLib |
-| 运行时 | Java 25 |
+| 运行时 | Java 21 及以上（26.x 服务端自身要求 Java 25） |
+| 构建 | JDK 21+，`--release 21` |
 | 许可 | GNU AGPL-3.0 |
 | 作者 | [239LAN_](https://github.com/239LAN) |
 
@@ -18,8 +19,8 @@
 `waypoint_transmit_range` 属性广播 waypoint，接收方依据 `waypoint_receive_range`
 属性接收。
 
-Folia 移除了该子系统，原因是其在区域化线程模型下不具备线程安全性。在 Folia 26.3
-控制台执行以下命令可验证：
+Folia 移除了该子系统，原因是其在区域化线程模型下不具备线程安全性。在 Folia 控制台
+执行以下命令可验证：
 
 ```
 > gamerule locatorBar
@@ -34,9 +35,61 @@ gamerule locatorBar<--[HERE]
 
 ---
 
-## 二、实现方式
+## 二、跨版本适配
 
-### 2.1 Folia 线程模型
+插件支持 Folia 发布的 1.21.6 – 26.3 全部版本。各版本 NMS 结构并不完全一致，
+桥接层用"多候选 + 运行期探测"解析，而不是按版本号硬编码分支。
+
+### 2.1 版本差异与解析策略
+
+| 版本段 | `Waypoint$Icon` 结构 | 数据包工厂 | 解析结果 |
+|---|---|---|---|
+| 1.21.6 – 1.21.11 | 有 `<init>(ResourceKey, Optional)` 构造器；`style` / `color` 字段**私有** | `addWaypointPosition` 等不变 | 构造器策略 |
+| 26.1 – 26.3 | 同时存在两参数构造器与无参构造器；字段改为 `public` | 同上 | 构造器策略（字段策略作为后备） |
+
+具体解析顺序：
+
+1. **Icon 构造**
+   - 候选 A：`(ResourceKey, Optional/OptionalInt/Integer/int)` 构造器；
+   - 候选 B：无参构造 + `setAccessible(true)` 写 `style` / `color` 字段；
+   - 用默认样式与 `0x00FF00` 做一次真实构造探测，第一个成功者胜出。
+2. **数据包工厂**
+   - 优先查找 `addWaypointPosition` / `updateWaypointPosition` / `removeWaypoint`；
+   - 名字变化时退回规范构造：`TrackedWaypoint.setPosition/empty` +
+     `(Operation, TrackedWaypoint)` 构造器；
+   - `Operation` 是包级私有类，常量字段同样经 `setAccessible(true)` 读取。
+3. **图标样式**
+   - 锚点 `WaypointStyleAssets.DEFAULT`、`createId(String)`，1.21.6 – 26.3 均存在；
+   - 再退回 `ResourceKey.create(ROOT_ID, ResourceLocation.parse(style))`。
+4. **发包链路**
+   - `Player#getHandle` → `ServerPlayer.connection` → `send(Packet)`；
+   - 字段按名字从类层级查找，`send` 按"参数能接收 Packet 实例"匹配。
+
+图标颜色的字节宽度（3 字节 RGB / 4 字节整型）由服务端自己的 `StreamCodec`
+决定，插件只构造 `Icon` 对象、不手写协议字节，因此跨版本不需要区分编码宽度。
+
+### 2.2 运行期识别
+
+启动日志与 `/locatorbar diag` 会打印实际采用的策略：
+
+```
+[LocatorBarRestore] LocatorBarRestore 已启用 | enabled=true range=256 period=10t color=hash style=minecraft:default | mc=1.21.6 icon=ctor(ResourceKey,Optional) packet=factory(addWaypointPosition)
+```
+
+- `icon=ctor(...)`：使用两参数构造器；
+- `icon=no-arg+fields(style,color)`：使用无参构造 + 字段写入；
+- `packet=factory(...)`：使用静态工厂；
+- `packet=canonical(...)`：退回 `Operation + TrackedWaypoint` 构造。
+
+若未来版本结构再次变化，最坏结果是启动时一条 `无法构造 Waypoint$Icon` /
+`找不到可用的 waypoint 包构造方式` 日志并停用插件，不会出现 `NoSuchMethodError`
+带崩服务端。
+
+---
+
+## 三、实现方式
+
+### 3.1 Folia 线程模型
 
 ```
 每个在线玩家对应一个独立区域任务（EntityScheduler.runAtFixedRate）
@@ -50,40 +103,43 @@ gamerule locatorBar<--[HERE]
 - 玩家下线、超出范围、切换维度：由下一轮差量计算识别，并由观察者向自身发送
   `UNTRACK`
 
-### 2.2 反射访问而非直接链接 NMS
+### 3.2 反射访问而非直接链接 NMS
 
 插件对 `net.minecraft.*` 的全部访问均通过反射完成。服务端版本变更时，最坏结果为
 功能失效并记录一条日志，不会因 `NoSuchMethodError` 导致插件加载失败。
 
 ---
 
-## 三、26.3 协议结构
+## 四、协议结构
 
-公开可查的 1.21.6 协议文档在 26.3 上已不适用。以下字节序列由 26.3 服务端内置
-`StreamCodec` 在实机环境中编码生成：
+1.21.6 – 26.3 上 waypoint 包的结构一致，以下字节由各版本服务端内置 `StreamCodec`
+在实机环境中编码生成：
 
 ```
 TRACK   00 | 01 <uuid:16> 11 "minecraft:default" 01 <rgb:3> 01 <x><y><z>
 UPDATE  02 | 01 <uuid:16> 11 "minecraft:default" 01 <rgb:3> 01 <x><y><z>
-UNTRACK 01 | 01 <uuid:16> 00
+UNTRACK 01 | 01 <uuid:16> 11 "minecraft:default" 00 00
 ```
 
-实测样本：
+实测样本（六个版本输出完全一致）：
 
 ```
-TRACK   00 0129b78c...1c64 11 6d696e6563726166743a64656661756c74 01 00ff00 01 00 40 00   (43B)
-UPDATE  02 ... 01 00ff00 01 10 46 e0ffffff0f                                                (47B)
-UNTRACK 01 ... 00                                                                             (37B)
+ICON    116d696e6563726166743a64656661756c740100ff00                                  (22B)
+TRACK   000129b78c5e72873c46b3c91a73ded91c64116d696e6563726166743a64656661756c740100ff0001004000   (44B)
+UPDATE  020129b78c5e72873c46b3c91a73ded91c64116d696e6563726166743a64656661756c740100ff00011046e0ffffff0f (48B)
+UNTRACK 010129b78c5e72873c46b3c91a73ded91c64116d696e6563726166743a64656661756c740000                (38B)
 ```
 
-与既有资料存在两处差异：
+要点：
 
-1. **icon 的 color 字段为 3 字节 RGB**，并非 1.21.6 文档所述之 4 字节整型。
-   若按 4 字节写入，其后的 `type` 字段及坐标数据将整体错位。
+1. **icon 的 color 字段为 3 字节 RGB**，1.21.6 – 26.3 均为如此（部分 1.21.6 文档
+   所述 4 字节整型与实际编码不符）。若按 4 字节写入，其后的 `type` 字段及坐标数据
+   将整体错位。
 2. `Operation` 为**包级私有类**。即使字段声明为 `public static final`，跨包读取
    仍须先调用 `setAccessible(true)`。
+3. `UNTRACK` 同样携带一次完整的 waypoint 编码（样式 + 空的类型），而不是只发 UUID。
 
-数据包结构（26.3）：
+数据包结构：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -92,29 +148,29 @@ UNTRACK 01 ... 00                                                               
 | style | String | `minecraft:default` |
 | hasColor | bool | — |
 | color | **3 字节 RGB** | 大端序 |
-| type | VarInt | 1=VEC3I，2=CHUNK，3=AZIMUTH |
+| type | VarInt | 0=EMPTY，1=VEC3I，2=CHUNK，3=AZIMUTH |
 | data | — | VEC3I：x、y、z 三个 VarInt |
 
 ---
 
-## 四、安装与使用
+## 五、安装与使用
 
-### 4.1 安装步骤
+### 5.1 安装步骤
 
-1. 将 `LocatorBarRestore-1.0.1.jar` 放置于服务端 `plugins/` 目录
-2. 以 Java 25 启动 Folia 26.3
+1. 将 `LocatorBarRestore-1.1.0.jar` 放置于服务端 `plugins/` 目录
+2. 以 Java 21 及以上启动 Folia（26.x 服务端需 Java 25）
 3. 控制台输出以下日志即表示加载成功：
 
 ```
-[LocatorBarRestore] LocatorBarRestore 已启用 | enabled=true range=256 period=10t color=hash style=minecraft:default
+[LocatorBarRestore] LocatorBarRestore 已启用 | enabled=true range=256 period=10t color=hash style=minecraft:default | mc=<服务端版本> icon=... packet=...
 ```
 
-### 4.2 命令
+### 5.2 命令
 
 | 命令 | 说明 |
 |---|---|
 | `/locatorbar status` | 查看运行状态 |
-| `/locatorbar diag` | 执行协议自检；需将 `debug` 设为 `true` 方可输出字节序列 |
+| `/locatorbar diag` | 查看版本识别结果；`debug: true` 时额外输出协议字节 |
 | `/locatorbar reload` | 重载配置，无需重启服务端 |
 | `/locatorbar about` | 查看版本、作者与仓库地址 |
 | `/locatorbar toggle [玩家]` | 将指定玩家从其他玩家的定位条中隐藏或恢复显示 |
@@ -127,7 +183,7 @@ UNTRACK 01 ... 00                                                               
 
 ---
 
-## 五、配置项
+## 六、配置项
 
 配置文件位于 `plugins/LocatorBarRestore/config.yml`。修改后执行
 `/locatorbar reload` 即可生效。
@@ -152,94 +208,122 @@ UNTRACK 01 ... 00                                                               
 
 ---
 
-## 六、实测记录
+## 七、实测记录
 
-测试环境：Folia 26.3 build 30，Java 25，Linux，离线模式，平坦世界；客户端为
-mineflayer，经 ViaBackwards 接入。
+### 7.1 版本矩阵
 
-### 6.1 协议自检
+测试环境：Linux x86_64，离线模式，平坦世界，无区域化参数调整。
+
+| Folia 构建 | Java | 插件加载 | 协议自检 | 真实客户端收发 |
+|---|---|---|---|---|
+| 1.21.6-6 | 21 | 通过 | 44 / 48 / 38 B | mineflayer 1.21.6：TRACK / UPDATE / UNTRACK |
+| 1.21.8-6 | 21 | 通过 | 同上 | — |
+| 1.21.11-14 | 21 | 通过 | 同上 | — |
+| 26.1.2-8 | 25 | 通过 | 同上 | mineflayer 26.1：TRACK |
+| 26.2-7 | 25 | 通过 | 同上 | — |
+| 26.3-30 | 25 | 通过 | 同上 | — |
+
+六个版本均自动识别为：
 
 ```
-[selftest] packet  = net.minecraft.network.protocol.game.ClientboundTrackedWaypointPacket
+icon=ctor(ResourceKey,Optional) packet=factory(addWaypointPosition)
+```
+
+> mineflayer 当前只支持到 26.1，26.2 / 26.3 的验证范围为协议层：服务端用自身
+> 编码器真实序列化，字节与低版本完全一致。
+
+### 7.2 协议自检
+
+```
+[selftest] server  = 1.21.6 / 1.21.6-R0.1-SNAPSHOT
+[selftest] bridge  = mc=1.21.6 icon=ctor(ResourceKey,Optional) packet=factory(addWaypointPosition)
 [selftest] icon    = style=ResourceKey[minecraft:waypoint_style_asset / minecraft:default] color=Optional[65280]
-[selftest] TRACK   = 00 (1B) 0129b78c5e72873c46b3c91a73ded91c64116d696e6563726166743a64656661756c740100ff0001004000 (43B)
-[selftest] UPDATE  = 02 (1B) ... (47B)
-[selftest] UNTRACK = 01 (1B) ... (37B)
+[selftest] ICON    = 116d696e6563726166743a64656661756c740100ff00 (22B)
+[selftest] TRACK   = ... (44B)
+[selftest] UPDATE  = ... (48B)
+[selftest] UNTRACK = ... (38B)
 ```
 
-### 6.2 双客户端收发
+### 7.3 双客户端收发
 
-Beta 进入时，Alpha 接收的数据包：
+1.21.6 服务端，mineflayer 客户端：
 
 ```json
 {"operation":"track",
  "waypoint":{"hasUUID":true,
    "uuid":"1110dc55-a244-318c-9843-101d405cbf34",
    "icon":{"style":"minecraft:default","color":{"red":128,"green":199,"blue":31}},
-   "type":"vec3i","data":{"x":-1,"y":-60,"z":3}}}
+   "type":"vec3i","data":{"x":4,"y":-60,"z":4}}}
 ```
 
-目标玩家移动时接收 `update`；Beta 退出后，Alpha 接收 `untrack`：
+Beta 向前移动时，Alpha 连续收到坐标递增的 `update`；Beta 退出后，Alpha 收到：
 
 ```json
 {"operation":"untrack","waypoint":{"hasUUID":true,"uuid":"1110dc55-...","type":"empty"}}
 ```
 
-### 6.3 对照结果
+### 7.4 对照结果
 
 | 条件 | 接收到的 waypoint 数据包数量 |
 |---|---|
 | 未安装插件 | **0** |
 | 安装插件，两名玩家进入 | 2（track） |
+| 其中一名玩家移动 | 每次位置变化一条 update |
 | 其中一名玩家退出 | 1（untrack） |
 
-### 6.4 配置热重载
+### 7.5 配置热重载
 
 | 操作 | 结果 |
 |---|---|
 | 设 `color-mode: fixed`、`fixed-color: #FF0000` 后执行 reload | 客户端接收到 `color {255,0,0}` |
-| 恢复为 `hash` 后执行 reload | 客户端接收到 `color {128,199,31}`（#80C71F） |
+| 恢复为 `hash` 后执行 reload | 客户端接收到颜色池分配结果（如 #80C71F） |
 | 设 `enabled: false` 后执行 reload | 接收数据包数量为 0 |
 
 ---
 
-## 七、已知限制
+## 八、已知限制
 
-- **仅保证兼容 26.3**。若后续版本变更 `ClientboundTrackedWaypointPacket` 的工厂
-  方法或 icon 结构，升级前应先将 `debug` 设为 `true` 并执行一次
-  `/locatorbar diag`。
+- **仅保证兼容 1.21.6 – 26.3**。未来版本若变更 `ClientboundTrackedWaypointPacket`
+  的工厂方法、`Waypoint$Icon` 结构或样式注册键，升级前应先将 `debug` 设为 `true`
+  并执行一次 `/locatorbar diag`；日志会指出识别失败的具体环节。
 - **自定义 style 需配套资源包**。客户端缺少对应 `waypoint_style` 资源时不建议使用；
   建议保持 `minecraft:default`。内置可用样式另有 `minecraft:bowtie`。
 - **服务端关闭时不执行清理**。`onDisable` 不补发 `UNTRACK`，以避免关服阶段触发
   线程检查异常；客户端残留标记将在重新连接后消失。
 - **未进行视觉渲染截图验证**。测试环境不具备图形客户端，验证范围为协议层：
-  真实 26.3 服务端发送的数据包经真实客户端解码后字段正确。HUD 绘制由原版代码
-  完成，不经过本插件。
-- **`/locatorbar toggle` 状态仅保存在内存**，服务端重启后清空。
+  waypoint 包经真实客户端解码后字段正确，HUD 绘制由原版代码完成，不经过本插件。
+- **`/locatorbar toggle` 状态仅保存在内存**，服务端重启或该玩家重新登录后清空。
+- **`toggle` 当前语义**：被隐藏玩家自己的定位条也会被一并清空（实现上是
+  `hidden.contains(viewer)` 时撤销全部已发标记），如需"只对他人隐藏"需后续调整。
 
 ---
 
-## 八、构建
+## 九、构建与测试
 
 ```bash
 mvn clean package
-# 输出：target/LocatorBarRestore-1.0.1.jar
+# 输出：target/LocatorBarRestore-1.1.0.jar
 ```
 
-需要 JDK 25。依赖仅为编译期的 `dev.folia:folia-api` 与 `io.netty:netty-buffer`，
-均不打包进 jar。
+- 编译目标 `--release 21`，因此 jar 可在 Java 21 – 25 的服务端运行；
+- 编译依赖仅为 `dev.folia:folia-api:1.21.6-R0.1-SNAPSHOT`（取最低支持版本的 API）
+  与 `io.netty:netty-buffer`，均为 `provided`，不打包进 jar；
+- CI 使用 Temurin JDK 21 构建。
 
-`verify/` 目录包含两个端到端测试脚本，依赖 Node.js 与 mineflayer：
+`verify/` 目录包含三个端到端测试脚本，依赖 Node.js 与 mineflayer：
 
 ```bash
 npm install mineflayer
-BOT_VERSION=1.21.11 node verify/test.js     # 验证 TRACK / UPDATE
-node verify/test2.js                        # 验证 UNTRACK
+BOT_VERSION=1.21.6 DROP_MOVE=0 node verify/test.js   # TRACK
+BOT_VERSION=1.21.6 node verify/test2.js              # UNTRACK
+BOT_VERSION=1.21.6 node verify/test3.js              # UPDATE（Beta 向前移动）
 ```
 
-注意事项：以 26.1 客户端连接 26.3 服务端时，ViaBackwards 对移动数据包的转换不完整，
-客户端将被以 `Invalid move player packet received` 断开连接。测试脚本中对移动数据包
-作了抑制处理，可维持稳定在线。该现象仅影响测试环境，不影响真实客户端。
+连接 26.1 服务端时把 `BOT_VERSION` 换成 `26.1`。
+
+注意事项：以 1.21.x 客户端经 ViaBackwards 接入更高版本服务端时，Via 对移动数据包的
+转换不完整，客户端会被以 `Invalid move player packet received` 断开连接。原生协议
+直连时不需要该变通；`verify/test.js` 中的 `DROP_MOVE=1` 仅用于该场景。
 
 ---
 

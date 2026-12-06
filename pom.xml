@@ -6,11 +6,11 @@
 
     <groupId>com.locatorbar</groupId>
     <artifactId>locatorbar-restore</artifactId>
-    <version>1.0.1</version>
+    <version>1.1.0</version>
     <packaging>jar</packaging>
 
     <name>LocatorBarRestore</name>
-    <description>在 Folia 26.3 上恢复定位条（Locator Bar）</description>
+    <description>在 Folia 1.21.6 – 26.3 上恢复定位条（Locator Bar）</description>
     <url>https://github.com/239LAN/LocatorBarRestore</url>
 
     <licenses>
@@ -37,10 +37,10 @@
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <maven.compiler.release>25</maven.compiler.release>
-        <folia.api.version>26.3.build.30-stable</folia.api.version>
-        <!-- 与 Folia 26.3 自带的 netty 对齐 -->
-        <netty.version>4.2.16.Final</netty.version>
+        <maven.compiler.release>21</maven.compiler.release>
+        <folia.api.version>1.21.6-R0.1-SNAPSHOT</folia.api.version>
+        <!-- 1.21.6 起的服务端均自带 netty；这里只用于编译期 ByteBuf -->
+        <netty.version>4.1.118.Final</netty.version>
     </properties>
 
     <repositories>

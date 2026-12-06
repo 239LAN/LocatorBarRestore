@@ -1,11 +1,11 @@
 name: LocatorBarRestore
-version: '1.0.1'
+version: '1.1.0'
 main: com.locatorbar.folia.LocatorBarPlugin
-api-version: '26.3'
+api-version: '1.21.6'
 folia-supported: true
 authors: [239LAN_]
 website: https://github.com/239LAN/LocatorBarRestore
-description: 在 Folia 26.3 上恢复定位条（Locator Bar）
+description: 在 Folia 1.21.6 – 26.3 上恢复定位条（Locator Bar）
 commands:
   locatorbar:
     aliases: [lb, locator]
