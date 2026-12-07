@@ -157,7 +157,7 @@ UNTRACK 010129b78c5e72873c46b3c91a73ded91c64116d696e6563726166743a64656661756c74
 
 ### 5.1 安装步骤
 
-1. 将 `LocatorBarRestore-1.1.0.jar` 放置于服务端 `plugins/` 目录
+1. 将 `LocatorBarRestore-1.1.1.jar` 放置于服务端 `plugins/` 目录
 2. 以 Java 21 及以上启动 Folia（26.x 服务端需 Java 25）
 3. 控制台输出以下日志即表示加载成功：
 
@@ -173,7 +173,7 @@ UNTRACK 010129b78c5e72873c46b3c91a73ded91c64116d696e6563726166743a64656661756c74
 | `/locatorbar diag` | 查看版本识别结果；`debug: true` 时额外输出协议字节 |
 | `/locatorbar reload` | 重载配置，无需重启服务端 |
 | `/locatorbar about` | 查看版本、作者与仓库地址 |
-| `/locatorbar toggle [玩家]` | 将指定玩家从其他玩家的定位条中隐藏或恢复显示 |
+| `/locatorbar toggle [玩家]` | 将指定玩家从其他玩家的定位条中隐藏或恢复显示；不影响该玩家本人看到的定位条 |
 
 别名：`/lb`、`/locator`
 权限节点：`locatorbar.admin`（默认 OP）
@@ -194,9 +194,10 @@ UNTRACK 010129b78c5e72873c46b3c91a73ded91c64116d696e6563726166743a64656661756c74
 | `tracking.range` | 256 | 追踪半径（方块），取值 8–4096 |
 | `tracking.update-interval-ticks` | 10 | 刷新周期（tick），取值 1–200 |
 | `tracking.same-world-only` | true | 仅显示同维度玩家 |
-| `visibility.show-spectators` | false | 旁观模式玩家是否可见 |
-| `visibility.hide-sneaking` | false | 潜行状态是否隐藏 |
-| `visibility.hide-invisible` | true | 隐身状态是否隐藏 |
+| `visibility.show-spectators` | false | 旁观模式玩家是否对所有玩家可见；false 时仅旁观者之间互相可见 |
+| `visibility.hide-sneaking` | true | 潜行状态是否隐藏（原版默认隐藏） |
+| `visibility.hide-invisible` | true | 隐身状态是否隐藏（原版默认隐藏） |
+| `visibility.hide-head-item` | true | 佩戴南瓜或头颅时是否隐藏（原版默认隐藏） |
 | `waypoint.color-mode` | hash | 取值 `hash`、`fixed`、`team` |
 | `waypoint.fixed-color` | #3AB3DA | `fixed` 模式使用的颜色 |
 | `waypoint.colors` | 6 色 | `hash` 与 `team` 模式的颜色池 |
@@ -206,13 +207,16 @@ UNTRACK 010129b78c5e72873c46b3c91a73ded91c64116d696e6563726166743a64656661756c74
 `color-mode` 设为 `team` 时，读取目标玩家所属队伍的颜色；目标玩家无队伍时退回
 `hash` 模式分配。
 
+可见性默认值与 1.21.6 原版一致：潜行、隐身、佩戴南瓜或头颅会隐藏；旁观者对
+普通玩家不可见，但旁观者之间互相可见。
+
 ---
 
 ## 七、实测记录
 
 ### 7.1 版本矩阵
 
-测试环境：Linux x86_64，离线模式，平坦世界，无区域化参数调整。
+验证环境：Linux x86_64，离线模式，平坦世界。
 
 | Folia 构建 | Java | 插件加载 | 协议自检 | 真实客户端收发 |
 |---|---|---|---|---|
@@ -270,6 +274,13 @@ Beta 向前移动时，Alpha 连续收到坐标递增的 `update`；Beta 退出�
 | 安装插件，两名玩家进入 | 2（track） |
 | 其中一名玩家移动 | 每次位置变化一条 update |
 | 其中一名玩家退出 | 1（untrack） |
+| Beta 潜行 5 秒 | Alpha 收到 1 条 untrack；潜行结束后 1 条 track |
+| Beta 获得 8 秒隐身 | Alpha 收到 1 条 untrack；效果结束后 1 条 track |
+| 执行 `/locatorbar toggle Beta` | Alpha 收到 1 条 untrack；Beta 客户端未收到 untrack |
+| 再次执行 `/locatorbar toggle Beta` | Alpha 收到 1 条 track |
+
+`toggle` 的验证重点在 Beta 客户端：其被隐藏的 15 秒内只保留此前收到的 Alpha
+标记，未收到任何 untrack，说明隐藏只作用于其他观察者。
 
 ### 7.5 配置热重载
 
@@ -290,11 +301,8 @@ Beta 向前移动时，Alpha 连续收到坐标递增的 `update`；Beta 退出�
   建议保持 `minecraft:default`。内置可用样式另有 `minecraft:bowtie`。
 - **服务端关闭时不执行清理**。`onDisable` 不补发 `UNTRACK`，以避免关服阶段触发
   线程检查异常；客户端残留标记将在重新连接后消失。
-- **未进行视觉渲染截图验证**。测试环境不具备图形客户端，验证范围为协议层：
-  waypoint 包经真实客户端解码后字段正确，HUD 绘制由原版代码完成，不经过本插件。
-- **`/locatorbar toggle` 状态仅保存在内存**，服务端重启或该玩家重新登录后清空。
-- **`toggle` 当前语义**：被隐藏玩家自己的定位条也会被一并清空（实现上是
-  `hidden.contains(viewer)` 时撤销全部已发标记），如需"只对他人隐藏"需后续调整。
+- **HUD 绘制由客户端原版代码完成**，插件只负责发送 waypoint 数据包，不参与渲染。
+- **`/locatorbar toggle` 状态保存在内存**，服务端重启后清空；玩家重新登录后仍保持隐藏。
 
 ---
 
@@ -302,7 +310,7 @@ Beta 向前移动时，Alpha 连续收到坐标递增的 `update`；Beta 退出�
 
 ```bash
 mvn clean package
-# 输出：target/LocatorBarRestore-1.1.0.jar
+# 输出：target/LocatorBarRestore-1.1.1.jar
 ```
 
 - 编译目标 `--release 21`，因此 jar 可在 Java 21 – 25 的服务端运行；

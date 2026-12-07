@@ -1,5 +1,5 @@
 /*
- * LocatorBarRestore - 在 Folia 26.3 上恢复定位条（Locator Bar）
+ * LocatorBarRestore - 在 Folia 上恢复定位条（Locator Bar）
  * Copyright (C) 2026 239LAN_
  *
  * This program is free software: you can redistribute it and/or modify
@@ -22,6 +22,7 @@ import net.kyori.adventure.text.format.TextColor;
 import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -30,12 +31,13 @@ import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerRespawnEvent;
+import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scoreboard.Team;
 
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -44,7 +46,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 
 /**
- * 在 Folia 26.3 上恢复定位条（Locator Bar）。
+ * 在 Folia 1.21.6 – 26.3 上恢复定位条（Locator Bar）。
  *
  * Folia 摘掉了原版的 ServerWaypointManager（区域线程模型下不是线程安全的），
  * 所以 /gamerule locatorBar 直接不存在，waypoint_transmit_range 也不生效。
@@ -58,15 +60,31 @@ import java.util.logging.Level;
  */
 public final class LocatorBarPlugin extends JavaPlugin implements Listener {
 
+    /**
+     * 原版会隐藏定位条标记的头部装备。
+     * 对应 waypoint_transmit_range_hide 修改器：南瓜与各类头颅。
+     */
+    private static final Set<Material> HIDING_HEADS = EnumSet.of(
+            Material.CARVED_PUMPKIN,
+            Material.SKELETON_SKULL,
+            Material.WITHER_SKELETON_SKULL,
+            Material.PLAYER_HEAD,
+            Material.ZOMBIE_HEAD,
+            Material.CREEPER_HEAD,
+            Material.DRAGON_HEAD,
+            Material.PIGLIN_HEAD);
+
     /** 每个玩家在自己的线程上写的坐标快照；at 为写入时刻（nanoTime），用于识别停更的条目 */
     private record Snapshot(UUID world, int x, int y, int z, Integer teamColor,
-                            boolean sneaking, boolean invisible, boolean spectator, long at) {}
+                            boolean sneaking, boolean invisible, boolean spectator,
+                            boolean hidingHead, long at) {}
 
-    /** 已经发给某个 viewer 的某个目标，用来算差量 */
-    private record Sent(int x, int y, int z) {}
+    /** 已经发给某个 viewer 的某个目标，用来算差量；color 参与比较，队伍色变化也能刷新 */
+    private record Sent(int x, int y, int z, int color) {}
 
     private static final class ViewerState {
-        final Map<UUID, Sent> sent = new HashMap<>();
+        /** 区域线程写、命令线程读，使用并发容器 */
+        final Map<UUID, Sent> sent = new ConcurrentHashMap<>();
         /** 需要先撤掉客户端上全部标记再重建：配置重载、重生、换维度都会置位 */
         volatile boolean resync;
         /** 上一轮 tick 时所在的维度；用于兜住未触发事件的换维度 */
@@ -78,10 +96,11 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
     /** 每个玩家自己的固定频率任务句柄；reload 改周期时要先 cancel 再重建。 */
     private final Map<UUID, io.papermc.paper.threadedregions.scheduler.ScheduledTask> tasks =
             new ConcurrentHashMap<>();
+    /** 被 /locatorbar toggle 隐藏的目标；只影响他人视角，不影响本人定位条 */
     private final Set<UUID> hidden = ConcurrentHashMap.newKeySet();
 
     private WaypointBridge bridge;
-    private PluginConfig config;
+    private volatile PluginConfig config;
 
     @Override
     public void onEnable() {
@@ -91,7 +110,7 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
         try {
             bridge = WaypointBridge.create(getLogger());
         } catch (Throwable t) {
-            getLogger().log(Level.SEVERE, "无法解析 26.3 的 waypoint 内部类，插件停用（服务端版本不匹配？）", t);
+            getLogger().log(Level.SEVERE, "无法解析服务端的 waypoint 内部类，插件停用（版本不匹配？）", t);
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
@@ -139,14 +158,7 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
         PluginConfig old = config;
         reloadConfig();
         config = PluginConfig.load(getConfig(), getLogger());
-
-        // 颜色 / 样式 / 开关只要变了，已发的 waypoint 都得重来，否则颜色不会更新。
-        // 注意不能只清本地账本：客户端那边仍然记着这些标记，必须让每个 viewer
-        // 在自己的线程上发一遍 UNTRACK 再重建，否则会留下没有对应玩家的孤儿点。
-        for (ViewerState st : viewers.values()) {
-            st.resync = true;
-        }
-        // 周期可能变了，调度要重排
+        // restartAll 会取消旧调度、给所有 viewer 置 resync，并按新周期重建
         restartAll();
         return old;
     }
@@ -156,11 +168,12 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
     }
 
     String describe() {
-        return "enabled=" + config.enabled
-                + " range=" + config.range
-                + " period=" + config.intervalTicks + "t"
-                + " color=" + config.colorMode.name().toLowerCase()
-                + " style=" + config.style;
+        PluginConfig c = config;
+        return "enabled=" + c.enabled
+                + " range=" + c.range
+                + " period=" + c.intervalTicks + "t"
+                + " color=" + c.colorMode.name().toLowerCase()
+                + " style=" + c.style;
     }
 
     // ------------------------------------------------------------ 主循环
@@ -201,19 +214,24 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
             tasks.put(id, task);
         }
     }
+
     private void tick(Player viewer) {
         if (!viewer.isOnline()) {
             return;
         }
+        PluginConfig cfg = config;
+        long now = System.nanoTime();
+
         UUID vid = viewer.getUniqueId();
         Location loc = viewer.getLocation();
         UUID wid = viewer.getWorld().getUID();
         int px = loc.getBlockX(), py = loc.getBlockY(), pz = loc.getBlockZ();
+        boolean viewerSpectator = viewer.getGameMode() == GameMode.SPECTATOR;
 
         // 发布自己的快照：只有自己的区域线程会写这一条
         index.put(vid, new Snapshot(wid, px, py, pz, ownTeamColor(viewer),
-                viewer.isSneaking(), viewer.isInvisible(),
-                viewer.getGameMode() == GameMode.SPECTATOR, System.nanoTime()));
+                viewer.isSneaking(), viewer.isInvisible(), viewerSpectator,
+                wearingHidingHead(viewer), now));
 
         ViewerState st = viewers.get(vid);
         if (st == null) {
@@ -234,19 +252,19 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
             untrackAll(viewer, st);
         }
 
-        // 总开关关掉，或本人被 /locatorbar toggle 关掉 -> 把已发的都撤掉
-        if (!config.enabled || hidden.contains(vid)) {
+        // 总开关关掉 -> 把已发的都撤掉。被 toggle 隐藏的玩家只是不再向别人广播，
+        // 本人仍然正常接收其他人的定位条。
+        if (!cfg.enabled) {
             untrackAll(viewer, st);
             return;
         }
 
-        Map<UUID, Sent> next = new HashMap<>();
-        long r2 = (long) config.range * config.range;
+        Map<UUID, Sent> next = new HashMap<>(16);
+        long r2 = (long) cfg.range * cfg.range;
         // 发布者任务停摆（实体 retire、所在区域长时间卡住）时，其快照会一直停在旧坐标。
         // 超过时限定为不存在，避免别人屏幕上留下一个不会移动的点。
-        long intervalMs = config.intervalTicks * 50L;
+        long intervalMs = cfg.intervalTicks * 50L;
         long staleNanos = Math.max(5_000L, intervalMs * 6) * 1_000_000L;
-        long now = System.nanoTime();
 
         for (Map.Entry<UUID, Snapshot> e : index.entrySet()) {
             UUID tid = e.getKey();
@@ -255,18 +273,24 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
             }
             Snapshot s = e.getValue();
             if (now - s.at() > staleNanos) {
+                // 停更条目直接从索引里清掉，避免长期运行后无界增长
+                index.remove(tid, s);
                 continue;
             }
-            if (config.sameWorldOnly && !s.world().equals(wid)) {
+            if (cfg.sameWorldOnly && !s.world().equals(wid)) {
                 continue;
             }
-            if (s.spectator() && !config.showSpectators) {
+            // 原版：旁观者对普通玩家不可见，但旁观者之间互相可见
+            if (s.spectator() && !cfg.showSpectators && !viewerSpectator) {
                 continue;
             }
-            if (s.invisible() && config.hideInvisible) {
+            if (s.invisible() && cfg.hideInvisible) {
                 continue;
             }
-            if (s.sneaking() && config.hideSneaking) {
+            if (s.sneaking() && cfg.hideSneaking) {
+                continue;
+            }
+            if (s.hidingHead() && cfg.hideHeadItem) {
                 continue;
             }
             long dx = (long) s.x() - px;
@@ -275,35 +299,44 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
             if (dx * dx + dy * dy + dz * dz > r2) {
                 continue;
             }
-            next.put(tid, new Sent(s.x(), s.y(), s.z()));
+            next.put(tid, new Sent(s.x(), s.y(), s.z(), cfg.colorFor(tid, s.teamColor())));
         }
 
-        // 差量：新增 track / 坐标变化 update
+        // 差量：新增 track / 坐标或颜色变化 update
         for (Map.Entry<UUID, Sent> e : next.entrySet()) {
             UUID tid = e.getKey();
             Sent want = e.getValue();
             Sent had = st.sent.get(tid);
-            int color = colorOf(tid);
             if (had == null) {
-                bridge.track(viewer, tid, config.style, color, want.x(), want.y(), want.z());
+                bridge.track(viewer, tid, cfg.style, want.color(), want.x(), want.y(), want.z());
+                st.sent.put(tid, want);
             } else if (!had.equals(want)) {
-                bridge.update(viewer, tid, config.style, color, want.x(), want.y(), want.z());
-            }
-        }
-        // 差量：出范围 / 换世界 / 下线 -> untrack
-        for (UUID tid : new HashSet<>(st.sent.keySet())) {
-            if (!next.containsKey(tid)) {
-                bridge.untrack(viewer, tid);
+                bridge.update(viewer, tid, cfg.style, want.color(), want.x(), want.y(), want.z());
+                st.sent.put(tid, want);
             }
         }
 
-        st.sent.clear();
-        st.sent.putAll(next);
+        // 差量：出范围 / 换世界 / 下线 / 被隐藏 -> untrack
+        List<UUID> gone = null;
+        for (UUID tid : st.sent.keySet()) {
+            if (!next.containsKey(tid)) {
+                if (gone == null) {
+                    gone = new ArrayList<>(4);
+                }
+                gone.add(tid);
+            }
+        }
+        if (gone != null) {
+            for (UUID tid : gone) {
+                bridge.untrack(viewer, tid);
+                st.sent.remove(tid);
+            }
+        }
     }
 
-    private int colorOf(UUID targetId) {
-        Snapshot s = index.get(targetId);
-        return config.colorFor(targetId, s == null ? null : s.teamColor());
+    private static boolean wearingHidingHead(Player player) {
+        ItemStack helmet = player.getInventory().getHelmet();
+        return helmet != null && HIDING_HEADS.contains(helmet.getType());
     }
 
     private static Integer ownTeamColor(Player player) {
@@ -338,7 +371,7 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
         }
         index.remove(id);
         viewers.remove(id);
-        hidden.remove(id);
+        // hidden 状态保留到服务端重启，玩家重新登录后仍然隐藏
         // 其他 viewer 的下一轮 diff 会自己发现目标消失并发 untrack
     }
 
@@ -399,7 +432,7 @@ public final class LocatorBarPlugin extends JavaPlugin implements Listener {
                 + "  viewers = " + viewers.size()
                 + "  links = " + trackedCount()
                 + "  hidden = " + hidden.size());
-        if (config.debug) {
+        if (config().debug) {
             try {
                 out.addAll(bridge.selfTest());
             } catch (Throwable t) {

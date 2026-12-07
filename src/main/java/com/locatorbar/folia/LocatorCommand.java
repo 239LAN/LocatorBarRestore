@@ -1,5 +1,5 @@
 /*
- * LocatorBarRestore - 在 Folia 26.3 上恢复定位条（Locator Bar）
+ * LocatorBarRestore - 在 Folia 1.21.6 – 26.3 上恢复定位条（Locator Bar）
  * Copyright (C) 2026 239LAN_
  *
  * This program is free software: you can redistribute it and/or modify

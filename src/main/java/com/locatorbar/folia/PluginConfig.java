@@ -1,5 +1,5 @@
 /*
- * LocatorBarRestore - 在 Folia 26.3 上恢复定位条（Locator Bar）
+ * LocatorBarRestore - 在 Folia 1.21.6 – 26.3 上恢复定位条（Locator Bar）
  * Copyright (C) 2026 239LAN_
  *
  * This program is free software: you can redistribute it and/or modify
@@ -44,6 +44,7 @@ final class PluginConfig {
     boolean showSpectators;
     boolean hideSneaking;
     boolean hideInvisible;
+    boolean hideHeadItem;
 
     ColorMode colorMode;
     int fixedColor;
@@ -64,8 +65,9 @@ final class PluginConfig {
         c.sameWorldOnly   = cfg.getBoolean("tracking.same-world-only", true);
 
         c.showSpectators  = cfg.getBoolean("visibility.show-spectators", false);
-        c.hideSneaking    = cfg.getBoolean("visibility.hide-sneaking", false);
+        c.hideSneaking    = cfg.getBoolean("visibility.hide-sneaking", true);
         c.hideInvisible   = cfg.getBoolean("visibility.hide-invisible", true);
+        c.hideHeadItem    = cfg.getBoolean("visibility.hide-head-item", true);
 
         String mode = String.valueOf(cfg.getString("waypoint.color-mode", "hash")).toUpperCase(Locale.ROOT);
         try {
@@ -114,6 +116,7 @@ final class PluginConfig {
                 Map.entry("visibility.show-spectators", showSpectators),
                 Map.entry("visibility.hide-sneaking", hideSneaking),
                 Map.entry("visibility.hide-invisible", hideInvisible),
+                Map.entry("visibility.hide-head-item", hideHeadItem),
                 Map.entry("waypoint.color-mode", colorMode.name().toLowerCase(Locale.ROOT)),
                 Map.entry("waypoint.fixed-color", String.format("#%06X", fixedColor)),
                 Map.entry("waypoint.colors", palette.stream().map(v -> String.format("#%06X", v)).toList()),
